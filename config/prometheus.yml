@@ -1,0 +1,87 @@
+# Конфигурация Prometheus для мониторинга PaddleOCR-VL сервисов
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Правила для алертов
+rule_files:
+  - "alert_rules.yml"
+
+# Конфигурация алертов
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+          - alertmanager:9093
+
+# Цели для мониторинга
+scrape_configs:
+  # Мониторинг самого Prometheus
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Мониторинг API Gateway
+  - job_name: 'api-gateway'
+    static_configs:
+      - targets: ['api-gateway:8080']
+    metrics_path: '/metrics'
+    scrape_interval: 10s
+
+  # Мониторинг PDF Processor Service
+  - job_name: 'pdf-processor'
+    static_configs:
+      - targets: ['pdf-processor:8001']
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+
+  # Мониторинг OCR Service
+  - job_name: 'ocr-service'
+    static_configs:
+      - targets: ['ocr-service:8002']
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+
+  # Мониторинг Table Extractor Service
+  - job_name: 'table-extractor'
+    static_configs:
+      - targets: ['table-extractor:8003']
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+
+  # Мониторинг Excel Exporter Service
+  - job_name: 'excel-exporter'
+    static_configs:
+      - targets: ['excel-exporter:8004']
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+
+  # Мониторинг PostgreSQL
+  - job_name: 'postgres'
+    static_configs:
+      - targets: ['database:5432']
+    scrape_interval: 30s
+
+  # Мониторинг Redis
+  - job_name: 'redis'
+    static_configs:
+      - targets: ['redis:6379']
+    scrape_interval: 30s
+
+  # Мониторинг Docker контейнеров
+  - job_name: 'docker'
+    static_configs:
+      - targets: ['host.docker.internal:9323']
+    scrape_interval: 30s
+
+  # Мониторинг системных ресурсов
+  - job_name: 'node-exporter'
+    static_configs:
+      - targets: ['node-exporter:9100']
+    scrape_interval: 30s
+
+# Конфигурация для хранения метрик
+storage:
+  tsdb:
+    retention.time: 30d
+    retention.size: 10GB

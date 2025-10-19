@@ -1,0 +1,224 @@
+version: '3.8'
+
+# Основной файл Docker Compose для микросервисной архитектуры
+# PaddleOCR-VL PDF Table Extraction System
+
+services:
+  # База данных PostgreSQL для хранения метаданных и результатов
+  database:
+    image: postgres:15-alpine
+    container_name: paddleocr_db
+    environment:
+      POSTGRES_DB: paddleocr_db
+      POSTGRES_USER: paddleocr_user
+      POSTGRES_PASSWORD: paddleocr_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./services/database/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - app_network
+    ports:
+      - "5432:5432"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paddleocr_user -d paddleocr_db"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Redis для кэширования и очередей задач
+  redis:
+    image: redis:7-alpine
+    container_name: paddleocr_redis
+    volumes:
+      - redis_data:/data
+    networks:
+      - app_network
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # PDF Processing Service - конвертация PDF в изображения
+  pdf-processor:
+    build:
+      context: ./services/pdf-processor
+      dockerfile: Dockerfile
+    container_name: paddleocr_pdf_processor
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgresql://paddleocr_user:paddleocr_password@database:5432/paddleocr_db
+    volumes:
+      - pdf_storage:/app/storage
+      - /tmp:/tmp
+    networks:
+      - app_network
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # OCR Service - обработка изображений с PaddleOCR-VL
+  ocr-service:
+    build:
+      context: ./services/ocr-service
+      dockerfile: Dockerfile
+    container_name: paddleocr_ocr_service
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgresql://paddleocr_user:paddleocr_password@database:5432/paddleocr_db
+      - CUDA_VISIBLE_DEVICES=0  # Использование GPU если доступно
+    volumes:
+      - pdf_storage:/app/storage
+      - model_cache:/app/models
+    networks:
+      - app_network
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Table Extraction Service - извлечение и структурирование таблиц
+  table-extractor:
+    build:
+      context: ./services/table-extractor
+      dockerfile: Dockerfile
+    container_name: paddleocr_table_extractor
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgresql://paddleocr_user:paddleocr_password@database:5432/paddleocr_db
+    volumes:
+      - pdf_storage:/app/storage
+    networks:
+      - app_network
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Excel Export Service - сохранение таблиц в XLSX
+  excel-exporter:
+    build:
+      context: ./services/excel-exporter
+      dockerfile: Dockerfile
+    container_name: paddleocr_excel_exporter
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgresql://paddleocr_user:paddleocr_password@database:5432/paddleocr_db
+    volumes:
+      - excel_storage:/app/storage
+    networks:
+      - app_network
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8004/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # API Gateway - маршрутизация запросов между сервисами
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+      dockerfile: Dockerfile
+    container_name: paddleocr_api_gateway
+    environment:
+      - DATABASE_URL=postgresql://paddleocr_user:paddleocr_password@database:5432/paddleocr_db
+      - PDF_PROCESSOR_URL=http://pdf-processor:8001
+      - OCR_SERVICE_URL=http://ocr-service:8002
+      - TABLE_EXTRACTOR_URL=http://table-extractor:8003
+      - EXCEL_EXPORTER_URL=http://excel-exporter:8004
+    ports:
+      - "8080:8080"
+    networks:
+      - app_network
+    depends_on:
+      database:
+        condition: service_healthy
+      pdf-processor:
+        condition: service_healthy
+      ocr-service:
+        condition: service_healthy
+      table-extractor:
+        condition: service_healthy
+      excel-exporter:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Monitoring Service - мониторинг состояния сервисов
+  monitoring:
+    build:
+      context: ./services/monitoring
+      dockerfile: Dockerfile
+    container_name: paddleocr_monitoring
+    environment:
+      - DATABASE_URL=postgresql://paddleocr_user:paddleocr_password@database:5432/paddleocr_db
+    ports:
+      - "3000:3000"  # Grafana
+      - "9090:9090"  # Prometheus
+    volumes:
+      - monitoring_data:/var/lib/grafana
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml
+    networks:
+      - app_network
+    depends_on:
+      - database
+    restart: unless-stopped
+
+# Определение сетей
+networks:
+  app_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# Определение томов для постоянного хранения данных
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  pdf_storage:
+    driver: local
+  excel_storage:
+    driver: local
+  model_cache:
+    driver: local
+  monitoring_data:
+    driver: local

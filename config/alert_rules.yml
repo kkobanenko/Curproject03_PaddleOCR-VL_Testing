@@ -1,0 +1,148 @@
+# Правила алертов для PaddleOCR-VL сервисов
+groups:
+  - name: paddleocr_alerts
+    rules:
+      # Алерт при недоступности API Gateway
+      - alert: APIGatewayDown
+        expr: up{job="api-gateway"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: api-gateway
+        annotations:
+          summary: "API Gateway недоступен"
+          description: "API Gateway не отвечает более 1 минуты"
+
+      # Алерт при высокой загрузке CPU
+      - alert: HighCPUUsage
+        expr: 100 - (avg by(instance) (irate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
+        for: 5m
+        labels:
+          severity: warning
+          service: system
+        annotations:
+          summary: "Высокая загрузка CPU"
+          description: "CPU загружен на {{ $value }}% более 5 минут"
+
+      # Алерт при нехватке памяти
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+          service: system
+        annotations:
+          summary: "Высокое использование памяти"
+          description: "Использование памяти составляет {{ $value }}%"
+
+      # Алерт при нехватке места на диске
+      - alert: LowDiskSpace
+        expr: (1 - (node_filesystem_avail_bytes / node_filesystem_size_bytes)) * 100 > 90
+        for: 5m
+        labels:
+          severity: critical
+          service: system
+        annotations:
+          summary: "Нехватка места на диске"
+          description: "Свободного места осталось {{ $value }}%"
+
+      # Алерт при недоступности базы данных
+      - alert: DatabaseDown
+        expr: up{job="postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: database
+        annotations:
+          summary: "База данных недоступна"
+          description: "PostgreSQL не отвечает более 1 минуты"
+
+      # Алерт при недоступности Redis
+      - alert: RedisDown
+        expr: up{job="redis"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: redis
+        annotations:
+          summary: "Redis недоступен"
+          description: "Redis не отвечает более 1 минуты"
+
+      # Алерт при высокой задержке обработки PDF
+      - alert: HighPDFProcessingLatency
+        expr: histogram_quantile(0.95, rate(pdf_processing_duration_seconds_bucket[5m])) > 300
+        for: 5m
+        labels:
+          severity: warning
+          service: pdf-processor
+        annotations:
+          summary: "Высокая задержка обработки PDF"
+          description: "95% запросов обрабатываются дольше 5 минут"
+
+      # Алерт при высокой частоте ошибок OCR
+      - alert: HighOCRErrorRate
+        expr: rate(ocr_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: ocr-service
+        annotations:
+          summary: "Высокая частота ошибок OCR"
+          description: "Частота ошибок OCR составляет {{ $value }} ошибок в секунду"
+
+      # Алерт при недоступности любого микросервиса
+      - alert: MicroserviceDown
+        expr: up{job=~"pdf-processor|ocr-service|table-extractor|excel-exporter"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: microservices
+        annotations:
+          summary: "Микросервис недоступен"
+          description: "Микросервис {{ $labels.job }} не отвечает более 2 минут"
+
+      # Алерт при высокой загрузке Docker контейнеров
+      - alert: HighDockerCPUUsage
+        expr: rate(container_cpu_usage_seconds_total[5m]) * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+          service: docker
+        annotations:
+          summary: "Высокая загрузка CPU в контейнере"
+          description: "Контейнер {{ $labels.name }} использует {{ $value }}% CPU"
+
+      # Алерт при высокой загрузке памяти в контейнерах
+      - alert: HighDockerMemoryUsage
+        expr: (container_memory_usage_bytes / container_spec_memory_limit_bytes) * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+          service: docker
+        annotations:
+          summary: "Высокое использование памяти в контейнере"
+          description: "Контейнер {{ $labels.name }} использует {{ $value }}% памяти"
+
+  - name: paddleocr_sla_alerts
+    rules:
+      # Алерт при нарушении SLA доступности
+      - alert: SLAAvailabilityBreach
+        expr: (up{job="api-gateway"} == 1) < 0.99
+        for: 10m
+        labels:
+          severity: critical
+          service: sla
+        annotations:
+          summary: "Нарушение SLA доступности"
+          description: "Доступность сервиса ниже 99%"
+
+      # Алерт при нарушении SLA времени отклика
+      - alert: SLAResponseTimeBreach
+        expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 2
+        for: 10m
+        labels:
+          severity: warning
+          service: sla
+        annotations:
+          summary: "Нарушение SLA времени отклика"
+          description: "95% запросов обрабатываются дольше 2 секунд"

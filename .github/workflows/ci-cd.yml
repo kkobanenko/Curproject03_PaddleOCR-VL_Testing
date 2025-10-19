@@ -1,0 +1,219 @@
+name: CI/CD Pipeline for PaddleOCR-VL PDF Table Extraction
+
+# Триггеры для запуска пайплайна
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:  # Ручной запуск
+
+# Переменные окружения
+env:
+  PROXMOX_HOST: 192.168.0.100
+  PROXMOX_PORT: 8006
+  DOCKER_REGISTRY: ghcr.io
+  IMAGE_NAME: paddleocr-vl-pdf-extractor
+
+jobs:
+  # Этап тестирования и проверки качества кода
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-cov flake8 black
+
+      - name: Code formatting check
+        run: |
+          black --check .
+          flake8 .
+
+      - name: Run tests
+        run: |
+          pytest tests/ --cov=services/ --cov-report=xml
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./coverage.xml
+          fail_ci_if_error: true
+
+  # Этап сборки Docker образов
+  build:
+    runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      matrix:
+        service: [pdf-processor, ocr-service, table-extractor, excel-exporter, api-gateway, monitoring]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.DOCKER_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.DOCKER_REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./services/${{ matrix.service }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Этап развертывания на ProxMox сервере
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main'  # Развертывание только из main ветки
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{ env.PROXMOX_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Deploy to ProxMox
+        run: |
+          ssh ${{ secrets.PROXMOX_USER }}@${{ env.PROXMOX_HOST }} << 'EOF'
+            # Переход в директорию проекта
+            cd /opt/paddleocr-vl-pdf-extractor
+            
+            # Обновление кода из репозитория
+            git pull origin main
+            
+            # Остановка текущих контейнеров
+            docker-compose down
+            
+            # Обновление образов
+            docker-compose pull
+            
+            # Запуск обновленных контейнеров
+            docker-compose up -d --build
+            
+            # Очистка неиспользуемых образов
+            docker image prune -f
+            
+            # Проверка состояния сервисов
+            docker-compose ps
+          EOF
+
+      - name: Health Check
+        run: |
+          # Ожидание запуска сервисов
+          sleep 30
+          
+          # Проверка доступности API Gateway
+          curl -f http://${{ env.PROXMOX_HOST }}:8080/health || exit 1
+          
+          # Проверка состояния всех сервисов
+          ssh ${{ secrets.PROXMOX_USER }}@${{ env.PROXMOX_HOST }} << 'EOF'
+            docker-compose ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+          EOF
+
+      - name: Notify deployment status
+        if: always()
+        run: |
+          if [ "${{ job.status }}" == "success" ]; then
+            echo "✅ Deployment successful!"
+          else
+            echo "❌ Deployment failed!"
+          fi
+
+  # Этап создания резервной копии базы данных
+  backup:
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{ env.PROXMOX_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Create database backup
+        run: |
+          ssh ${{ secrets.PROXMOX_USER }}@${{ env.PROXMOX_HOST }} << 'EOF'
+            # Создание директории для бэкапов
+            mkdir -p /opt/backups/paddleocr
+            
+            # Создание бэкапа базы данных
+            docker-compose exec -T database pg_dump -U paddleocr_user paddleocr_db > /opt/backups/paddleocr/backup_$(date +%Y%m%d_%H%M%S).sql
+            
+            # Удаление старых бэкапов (старше 7 дней)
+            find /opt/backups/paddleocr -name "backup_*.sql" -mtime +7 -delete
+            
+            echo "Backup created successfully"
+          EOF
+
+  # Этап мониторинга и уведомлений
+  monitor:
+    runs-on: ubuntu-latest
+    needs: [deploy, backup]
+    if: always()
+    
+    steps:
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{ env.PROXMOX_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Check service health
+        run: |
+          ssh ${{ secrets.PROXMOX_USER }}@${{ env.PROXMOX_HOST }} << 'EOF'
+            echo "=== Service Status ==="
+            docker-compose ps
+            
+            echo "=== Resource Usage ==="
+            docker stats --no-stream --format "table {{.Container}}\t{{.CPUPerc}}\t{{.MemUsage}}"
+            
+            echo "=== Disk Usage ==="
+            df -h /opt/paddleocr-vl-pdf-extractor
+          EOF
+
+      - name: Send notification
+        if: always()
+        run: |
+          echo "CI/CD Pipeline completed with status: ${{ job.status }}"
+          # Здесь можно добавить отправку уведомлений в Slack, Telegram или email
